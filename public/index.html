@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Multiplayer Drawing Canvas</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: #1a1a2e;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    touch-action: none;
+  }
+
+  canvas {
+    display: block;
+    cursor: crosshair;
+  }
+
+  #toolbar {
+    position: fixed;
+    top: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    background: rgba(22, 22, 40, 0.92);
+    backdrop-filter: blur(12px);
+    padding: 10px 20px;
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: 0 4px 24px rgba(0, 0, 0, 0.4);
+    z-index: 10;
+  }
+
+  #toolbar label {
+    color: #aaa;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  #brushSize {
+    width: 80px;
+    accent-color: #7c5cfc;
+    cursor: pointer;
+  }
+
+  #sizeDisplay {
+    color: #ccc;
+    font-size: 12px;
+    min-width: 24px;
+    text-align: center;
+  }
+
+  #colorPicker {
+    width: 32px;
+    height: 32px;
+    border: 2px solid rgba(255, 255, 255, 0.15);
+    border-radius: 8px;
+    cursor: pointer;
+    background: none;
+    padding: 0;
+  }
+
+  #colorPicker::-webkit-color-swatch-wrapper { padding: 2px; }
+  #colorPicker::-webkit-color-swatch { border: none; border-radius: 4px; }
+
+  #clearBtn {
+    background: rgba(255, 70, 70, 0.15);
+    color: #ff6b6b;
+    border: 1px solid rgba(255, 70, 70, 0.25);
+    padding: 6px 14px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+    transition: background 0.2s;
+  }
+
+  #clearBtn:hover { background: rgba(255, 70, 70, 0.3); }
+
+  #status {
+    position: fixed;
+    bottom: 16px;
+    right: 16px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: rgba(22, 22, 40, 0.92);
+    backdrop-filter: blur(12px);
+    padding: 8px 16px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: #aaa;
+    font-size: 13px;
+    z-index: 10;
+  }
+
+  #statusDot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #4ade80;
+    transition: background 0.3s;
+  }
+
+  #statusDot.disconnected { background: #ef4444; }
+</style>
+</head>
+<body>
+
+<div id="toolbar">
+  <label>
+    Brush
+    <input type="range" id="brushSize" min="1" max="20" value="3">
+    <span id="sizeDisplay">3</span>
+  </label>
+  <input type="color" id="colorPicker" value="#7c5cfc" title="Pick color">
+  <button id="clearBtn">Clear</button>
+</div>
+
+<div id="status">
+  <span id="statusDot"></span>
+  <span id="userCount">Connecting...</span>
+</div>
+
+<canvas id="canvas"></canvas>
+
+<script>
+(function() {
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  const brushSize = document.getElementById('brushSize');
+  const sizeDisplay = document.getElementById('sizeDisplay');
+  const colorPicker = document.getElementById('colorPicker');
+  const clearBtn = document.getElementById('clearBtn');
+  const statusDot = document.getElementById('statusDot');
+  const userCount = document.getElementById('userCount');
+
+  let drawing = false;
+  let myColor = colorPicker.value;
+  let prevX = 0;
+  let prevY = 0;
+  let ws = null;
+  let reconnectDelay = 1000;
+
+  // Resize canvas to fill viewport
+  function resize() {
+    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+    ctx.putImageData(imgData, 0, 0);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+  }
+
+  window.addEventListener('resize', resize);
+  resize();
+
+  // Draw a line segment
+  function drawLine(x1, y1, x2, y2, color, size) {
+    ctx.beginPath();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = size;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+  }
+
+  // Brush size slider
+  brushSize.addEventListener('input', () => {
+    sizeDisplay.textContent = brushSize.value;
+  });
+
+  // Color picker
+  colorPicker.addEventListener('input', () => {
+    myColor = colorPicker.value;
+  });
+
+  // Clear button
+  clearBtn.addEventListener('click', () => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'clear' }));
+    }
+  });
+
+  // Get position from mouse or touch event
+  function getPos(e) {
+    if (e.touches && e.touches.length > 0) {
+      return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+    }
+    return { x: e.clientX, y: e.clientY };
+  }
+
+  function startDraw(e) {
+    e.preventDefault();
+    drawing = true;
+    const pos = getPos(e);
+    prevX = pos.x;
+    prevY = pos.y;
+  }
+
+  function moveDraw(e) {
+    e.preventDefault();
+    if (!drawing) return;
+    const pos = getPos(e);
+    const size = parseInt(brushSize.value);
+
+    drawLine(prevX, prevY, pos.x, pos.y, myColor, size);
+
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({
+        type: 'draw',
+        prevX: prevX,
+        prevY: prevY,
+        x: pos.x,
+        y: pos.y,
+        color: myColor,
+        size: size,
+        drawing: true
+      }));
+    }
+
+    prevX = pos.x;
+    prevY = pos.y;
+  }
+
+  function stopDraw(e) {
+    if (e) e.preventDefault();
+    drawing = false;
+  }
+
+  // Mouse events
+  canvas.addEventListener('mousedown', startDraw);
+  canvas.addEventListener('mousemove', moveDraw);
+  canvas.addEventListener('mouseup', stopDraw);
+  canvas.addEventListener('mouseleave', stopDraw);
+
+  // Touch events
+  canvas.addEventListener('touchstart', startDraw, { passive: false });
+  canvas.addEventListener('touchmove', moveDraw, { passive: false });
+  canvas.addEventListener('touchend', stopDraw, { passive: false });
+  canvas.addEventListener('touchcancel', stopDraw, { passive: false });
+
+  // WebSocket connection
+  function connect() {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = proto + '//' + window.location.host + window.location.pathname.replace(/\/[^/]*$/, '/');
+
+    ws = new WebSocket(wsUrl);
+
+    ws.onopen = () => {
+      statusDot.classList.remove('disconnected');
+      reconnectDelay = 1000;
+    };
+
+    ws.onclose = () => {
+      statusDot.classList.add('disconnected');
+      userCount.textContent = 'Reconnecting...';
+      setTimeout(connect, reconnectDelay);
+      reconnectDelay = Math.min(reconnectDelay * 1.5, 10000);
+    };
+
+    ws.onerror = () => {
+      ws.close();
+    };
+
+    ws.onmessage = (event) => {
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+
+      switch (msg.type) {
+        case 'init':
+          myColor = msg.color;
+          colorPicker.value = hslToHex(msg.color);
+          break;
+
+        case 'history':
+          msg.data.forEach((d) => {
+            if (d.type === 'draw' && d.drawing) {
+              drawLine(d.prevX, d.prevY, d.x, d.y, d.color, d.size);
+            }
+          });
+          break;
+
+        case 'draw':
+          if (msg.drawing) {
+            drawLine(msg.prevX, msg.prevY, msg.x, msg.y, msg.color, msg.size);
+          }
+          break;
+
+        case 'clear':
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          break;
+
+        case 'users':
+          userCount.textContent = msg.count + ' user' + (msg.count !== 1 ? 's' : '') + ' online';
+          break;
+      }
+    };
+  }
+
+  // Convert HSL string to hex for color picker
+  function hslToHex(hslStr) {
+    const match = hslStr.match(/hsl\((\d+),\s*(\d+)%,\s*(\d+)%\)/);
+    if (!match) return '#7c5cfc';
+    let h = parseInt(match[1]) / 360;
+    let s = parseInt(match[2]) / 100;
+    let l = parseInt(match[3]) / 100;
+
+    let r, g, b;
+    if (s === 0) {
+      r = g = b = l;
+    } else {
+      function hue2rgb(p, q, t) {
+        if (t < 0) t += 1;
+        if (t > 1) t -= 1;
+        if (t < 1/6) return p + (q - p) * 6 * t;
+        if (t < 1/2) return q;
+        if (t < 2/3) return p + (q - p) * (2/3 - t) * 6;
+        return p;
+      }
+      const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+      const p = 2 * l - q;
+      r = hue2rgb(p, q, h + 1/3);
+      g = hue2rgb(p, q, h);
+      b = hue2rgb(p, q, h - 1/3);
+    }
+
+    const toHex = (c) => {
+      const hex = Math.round(c * 255).toString(16);
+      return hex.length === 1 ? '0' + hex : hex;
+    };
+
+    return '#' + toHex(r) + toHex(g) + toHex(b);
+  }
+
+  connect();
+})();
+</script>
+</body>
+</html>
